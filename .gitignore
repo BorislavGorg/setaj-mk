@@ -1,0 +1,40 @@
+# ── Зависности (се регенерираат со npm install) ──
+node_modules/
+*/node_modules/
+**/node_modules/
+
+# ── Build излези ──
+dist/
+frontend/dist/
+*.local
+
+# ── Логови ──
+*.log
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+
+# ── Околина / тајни ──
+.env
+.env.local
+.env.*.local
+
+# ── OS фајлови ──
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# ── Уредувачи ──
+.vscode/
+.idea/
+*.swp
+
+# ── Backend перзистенција (по избор — види забелешка подолу) ──
+# backend/data.json
+
+# ── Python cache од генераторите за документација ──
+__pycache__/
+*.pyc
+
+# Дупликат/стар frontend scaffold — не се качува
+frontend2/
