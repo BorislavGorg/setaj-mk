@@ -48,7 +48,8 @@ function saveData() {
                 adminDeletes: Array.from(adminDeletes),
                 reviewsStore,
                 favoritesStore,
-                coordsCache
+                coordsCache,
+                amenitiesCache
             };
             fs.writeFileSync(DATA_FILE, JSON.stringify(data, null, 2), 'utf8');
         } catch (e) {
@@ -84,6 +85,10 @@ let favoritesStore = {};
 // За реални GPS позиции на главната мапа (background preload од detail страни)
 let coordsCache = {};
 
+// 🏷️ Amenities cache — id → {hasWifi, hasParking, ...} флагови за филтрите.
+// Перзистира во data.json → по рестарт филтрите работат ВЕДНАШ без re-scraping.
+let amenitiesCache = {};
+
 // Users — почнуваат со hardcoded admin
 let users = [
     { id: 'admin-1', username: 'admin', password: 'admin123', email: 'admin@setaj.mk', name: 'Администратор', role: 'admin' }
@@ -105,7 +110,8 @@ if (persisted) {
     if (persisted.reviewsStore) reviewsStore = persisted.reviewsStore;
     if (persisted.favoritesStore) favoritesStore = persisted.favoritesStore;
     if (persisted.coordsCache) coordsCache = persisted.coordsCache;
-    console.log(`💾 Вчитани ${users.length} корисници, ${userListings.length + userAdventures.length + userGastronomies.length} постови, ${Object.keys(coordsCache).length} координати од data.json`);
+    if (persisted.amenitiesCache) amenitiesCache = persisted.amenitiesCache;
+    console.log(`💾 Вчитани ${users.length} корисници, ${userListings.length + userAdventures.length + userGastronomies.length} постови, ${Object.keys(coordsCache).length} координати, ${Object.keys(amenitiesCache).length} amenities од data.json`);
 }
 
 // Осигурај дека admin секогаш постои (дури и ако data.json е стар)
@@ -433,39 +439,74 @@ function extractAmenities(included = [], amenities = []) {
     };
 }
 
-// Background batch scraping — по 12 огласи паралелно (многу побрзо)
-async function preloadAmenities(listings) {
-    const BATCH = 12;
-    const startTime = Date.now();
-    let count = 0;
-    let errors = 0;
+// ═══════════════════════════════════════════════════════════════
+// ОБЕДИНЕТ background preload за сместувања:
+// од ЕДЕН detail fetch вади И amenities (за филтрите) И координати (за мапата).
+// Резултатите се перзистираат во data.json → по рестарт сè работи веднаш.
+// ═══════════════════════════════════════════════════════════════
+let listingDetailsPreloadRunning = false;
 
-    for (let i = 0; i < listings.length; i += BATCH) {
-        const batch = listings.slice(i, i + BATCH);
-        await Promise.all(batch.map(async (listing) => {
-            if (detailCache[listing.id]) {
-                const d = detailCache[listing.id];
-                listing.amenities = extractAmenities(d.included, d.amenities);
-                return;
-            }
-            try {
-                const detail = await scrapeListingDetail(listing.url);
-                detailCache[listing.id] = detail;
-                listing.amenities = extractAmenities(detail.included, detail.amenities);
-                count++;
-            } catch (e) {
-                listing.amenities = {};
-                errors++;
-            }
-        }));
-        const done = Math.min(i + BATCH, listings.length);
-        const pct = Math.round((done / listings.length) * 100);
-        console.log(`📊 Amenities: ${done}/${listings.length} (${pct}%)`);
-        // Многу мала пауза — kajak.mk може да поднесе
-        await new Promise(r => setTimeout(r, 50));
+async function preloadListingDetails() {
+    if (listingDetailsPreloadRunning) return;
+    // Само огласи што сè уште немаат amenities во кешот
+    const toFetch = cache.data.filter(l => l.id && amenitiesCache[l.id] === undefined);
+    if (toFetch.length === 0) return;
+
+    listingDetailsPreloadRunning = true;
+    const BATCH = 10;
+    const startTime = Date.now();
+    let ok = 0, errors = 0;
+    console.log(`📊 Details preload: ${toFetch.length} огласи (amenities + координати)...`);
+
+    try {
+        for (let i = 0; i < toFetch.length; i += BATCH) {
+            const batch = toFetch.slice(i, i + BATCH);
+            await Promise.all(batch.map(async (listing) => {
+                try {
+                    let d = detailCache[listing.id];
+                    if (!d) {
+                        const url = listing.url || `https://kajak.mk/smestuvanje/${listing.id}`;
+                        d = await scrapeListingDetail(url);
+                        detailCache[listing.id] = d;
+                    }
+                    // 🏷️ Amenities флагови (за филтрите)
+                    const flags = extractAmenities(d.included, d.amenities);
+                    amenitiesCache[listing.id] = flags;
+                    listing.amenities = flags;
+                    // 📍 Координати (за мапата) — од истиот fetch, без двојно scraping
+                    if (typeof d.lat === 'number' && typeof d.lng === 'number') {
+                        coordsCache[listing.id] = { lat: d.lat, lng: d.lng };
+                    } else if (coordsCache[listing.id] === undefined) {
+                        coordsCache[listing.id] = null;
+                    }
+                    ok++;
+                } catch (e) {
+                    // null = „пробано, не успеа" — нема бескрајни повторувања
+                    amenitiesCache[listing.id] = null;
+                    errors++;
+                }
+            }));
+            const done = Math.min(i + BATCH, toFetch.length);
+            console.log(`📊 Details: ${done}/${toFetch.length} (${Math.round(done / toFetch.length * 100)}%)`);
+            if (i % 100 === 0) saveData();   // периодично зачувување
+            await new Promise(r => setTimeout(r, 120));
+        }
+        saveData();
+        const elapsed = ((Date.now() - startTime) / 1000).toFixed(0);
+        console.log(`✅ Details preload: ${ok} успешни, ${errors} грешки (за ${elapsed}s)`);
+    } finally {
+        listingDetailsPreloadRunning = false;
     }
-    const elapsed = ((Date.now() - startTime) / 1000).toFixed(1);
-    console.log(`✅ Amenities за ${count} огласи (${errors} грешки) за ${elapsed}s`);
+}
+
+// Merge на кешираните amenities во листата (како mergeCoords, но за флаговите)
+function mergeAmenities(items) {
+    return items.map(it => {
+        if (it.amenities) return it;                       // веќе има (user пост или свежо)
+        const a = amenitiesCache[it.id];
+        if (a && typeof a === 'object') return { ...it, amenities: a };
+        return it;
+    });
 }
 
 app.get('/api/listings', async (req, res) => {
@@ -480,14 +521,6 @@ app.get('/api/listings', async (req, res) => {
         if (cache.data.length === 0 && !cache.loading) {
             const { scrapePage } = require('./scraper');
             await progressiveLoad(cache, scrapePage, 80, '🏡 Сместувања');
-            // По завршување на сите страни → preload amenities во позадина
-            // (не блокираме response)
-            const waitForCompletion = setInterval(() => {
-                if (!cache.loading) {
-                    clearInterval(waitForCompletion);
-                    preloadAmenities(cache.data).catch(console.error);
-                }
-            }, 2000);
         } else if (isExpired && !cache.loading) {
             const { scrapePage } = require('./scraper');
             progressiveLoad(cache, scrapePage, 80, '🏡 Сместувања');  // без await — позадина
@@ -501,21 +534,25 @@ app.get('/api/listings', async (req, res) => {
             .filter(l => !adminDeletes.has(l.id))
             .map(l => adminEdits[l.id] ? { ...l, ...adminEdits[l.id] } : l);
 
-        // 📍 Merge реални координати (од coords preload cache)
+        // 🏷️ Merge amenities (за филтрите) + 📍 координати (за мапата) од кеш
+        allListings = mergeAmenities(allListings);
         allListings = mergeCoords(allListings);
 
-        // 📍 Стартуваj coords preload во позадина (ако не е во тек и cache е целосен)
+        // 🚀 ЕДЕН обединет background job: amenities + координати од ист detail fetch.
+        // Се стартува на секое барање (guard flag внатре) → работи и по TTL refresh
+        // и по рестарт, не само на првото барање.
         if (!cache.loading && cache.data.length > 0) {
-            const { scrapeListingDetail } = require('./scraper');
-            preloadCoords(cache.data, scrapeListingDetail, 'https://kajak.mk/smestuvanje', 'listing', '🏡 Сместувања')
-                .catch(() => {});
+            preloadListingDetails().catch(console.error);
         }
 
         res.json({
             success: true,
             count: allListings.length,
             listings: allListings,
-            isLoading: cache.loading  // ⬅ frontend полл-ира додека е true
+            isLoading: cache.loading,  // ⬅ frontend полл-ира додека е true
+            // true додека background job-от уште вади amenities → frontend полл-ира
+            amenitiesLoading: listingDetailsPreloadRunning ||
+                (cache.data.length > 0 && cache.data.some(l => amenitiesCache[l.id] === undefined))
         });
     } catch (err) {
         res.status(500).json({ success: false, error: err.message });

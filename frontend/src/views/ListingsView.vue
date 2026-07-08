@@ -166,7 +166,8 @@ export default {
     return {
       listings: [],
       loading: true,
-      isLoadingPages: false,  // 🆕 додека backend ги вчитува сите страни
+      isLoadingPages: false,   // додека backend ги вчитува сите страни
+      amenitiesLoading: false, // додека backend вади amenities за филтрите
       currentPage: 1,
       perPage: 21,
       ratingsState,
@@ -216,7 +217,8 @@ export default {
       return this.listings.filter(l => l.amenities).length
     },
     loadingAmenities() {
-      return this.listings.length > 0 && this.amenitiesLoaded < this.listings.length
+      // Серверот кажува дали background preload-от е готов (посигурно од локално броење)
+      return this.amenitiesLoading
     },
 
     uniqueLocations() {
@@ -368,7 +370,8 @@ export default {
       const res = await fetch('http://localhost:3000/api/listings')
       const data = await res.json()
       this.listings = data.listings
-      this.isLoadingPages = !!data.isLoading   // ⬅ true додека backend се вчитува
+      this.isLoadingPages = !!data.isLoading          // ⬅ true додека backend вчитува страни
+      this.amenitiesLoading = !!data.amenitiesLoading // ⬅ true додека се вадат филтер-податоци
     },
 
     resetFilters() {
